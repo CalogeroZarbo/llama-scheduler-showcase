@@ -1,0 +1,20 @@
+{
+  "engine": {
+    "expert-cache": "auto",
+    "peer-reserve-mib": 1000,
+    "prefill": "auto",
+    "resident-experts": true
+  },
+  "models": [
+    {
+      "gpu": "0,1",
+      "kv": "int8",
+      "max-context": 262144,
+      "model": "/models/basalt/Qwen3.8-FN-NVFP4-v2.basalt"
+    }
+  ],
+  "server": {
+    "port": 3998
+  },
+  "version": 2
+}

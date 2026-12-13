@@ -1,0 +1,232 @@
+server:
+  port: 8083
+  host: 0.0.0.0
+  parallel_slots: 2
+  queue_timeout: 300
+# P5 role aliases: short names clients may put in `model`, mapped to the long
+# canonical keys. Resolved ONLY at the scheduler's API boundary (proxy_request,
+# before any routing decision) — every internal key stays canonical: models.ini,
+# the strata:/basalt: `models:` lists, watchdog, GPU handoff, cost tracker.
+# Exact match only, no fuzzy/prefix/case folding: an unknown name still fails
+# exactly as it did before aliases existed. An engine/quant change is now one
+# line here instead of a sweep of the ~9 client configs that hardwire the label.
+# `/v1/models` advertises these (with `resolved_model`) next to the raw entries.
+aliases:
+  flash-next: Qwen3.8-Flash-Next-Q4_K_XL-256k
+  qwen-27b: Qwen3.8-27B-Q4_1-kv_q4_0_q4_0-256k-dflash2
+llama_server:
+  binary: /opt/llama.cpp/build/bin/llama-server
+  # No local fallback binaries: older builds were removed after a soak test
+  # of this one passed. Rollback llama.cpp = rebuild from tag; rollback of the
+  # MoE stack = flip the model's `backend:` (see below).
+  startup_timeout: 600
+router:
+  enabled: true
+  models_preset: models.ini
+  models_max: 1
+  autoload: true
+  keep_alive_seconds: 10000
+  load_timeout: 600
+  # Watchdog: detects a wedged model child (no tokens for N seconds while
+  # requests are in flight) and restarts the router instead of a manual restart.
+  # watchdog_stall_seconds: no token for this long AND GPU idle => wedge;
+  # a healthy prefill/think keeps the GPU busy (80-90%) so it does not fire.
+  # watchdog_hard_cap_seconds: absolute backstop (no token, GPU busy or not).
+  watchdog_enabled: true
+  watchdog_stall_seconds: 30
+  watchdog_gpu_idle_threshold: 10
+  watchdog_gpu_idle_samples: 3
+  watchdog_hard_cap_seconds: 1800
+  watchdog_max_restarts: 3
+  watchdog_cooldown_seconds: 60
+experimental:
+  batch_size: 2048
+  microbatch: 256
+  kv_unified: true
+  cache_ram: 0
+  no_mmap: true
+  mlock: true
+  no_host: true
+  log_timestamps: true
+  log_prefix: true
+  log_colors_off: false
+  reasoning: true
+  # (NC-5) Set to false to avoid double-reasoning with reasoning_content promotion
+  # in the scheduler. The scheduler promotes reasoning_content → content,
+  # so preserve_thinking: true would duplicate the thinking tags.
+  preserve_thinking: false
+  default_temperature: 0.6
+  default_top_k: 20
+  default_min_p: 0.0
+  cache_reuse: 256
+strata:
+  # S1 dual-backend: Strata engine (Qwen3.8-Flash-Next on 5090). Spawned by
+  # the scheduler on first Flash Next request (same pattern as the llama.cpp
+  # router), stopped when the 27B dflash2 fallback needs the GPU.
+  # venv is baked into the image at /opt/strata-venv (S1: rebuilt, not a host
+  # symlink). Engine binary + data are mounted (see docker-compose.yml).
+  enabled: true
+  python: /opt/strata-venv/bin/python
+  server: /opt/strata/serve/server.py
+  config: /app/strata-container.json
+  port: 3999
+  startup_timeout: 300
+  # Model names that route to Strata (everything else goes to the llama.cpp
+  # router). The name is what clients put in `model`.
+  models:
+    - Qwen3.8-Flash-Next-Q4_K_XL-256k
+basalt:
+  # P2 dual-backend: Basalt engine (Blackwell fork of Strata, +180-210% decode
+  # measured 30/10 on this rig). Same lifecycle as `strata:` — spawned by the
+  # scheduler on the first Flash Next request, stopped when the 27B fallback
+  # needs the GPU (one backend holds the GPUs at a time, models_max 1).
+  # THE SWITCH is the model entry's `backend:` field below (strata | basalt),
+  # NOT this section: both sections stay enabled so a rollback is a flip +
+  # recreate. venv is baked into the image at /opt/basalt-venv (P0 gap: the
+  # image python 3.12 has no numpy/jinja2/pillow/psutil; the host .venv is
+  # 3.11, not mountable). Engine + model pack are mounted (docker-compose).
+  enabled: true
+  # Direct `python -m serve.server --engine-bin <binary>` — the `bin/basalt
+  # serve` wrapper is BYPASSED: serve.cpp cd's into BASALT_SOURCE_DIR, a path
+  # baked into the binary at compile time (the host checkout), which does not
+  # exist in this container (rc=1 "cannot enter the source tree", 31/10).
+  python: /opt/basalt-venv/bin/python
+  # The engine SYMLINK TREE, not a binary path: the symlink is the version
+  # switch (engine -> versions/<sha>, deprecation rule — a rebuild of the
+  # working checkout can never silently change what production runs). Both
+  # the C++ engine (binary) and the python server (source/cwd) come from the
+  # pinned version.
+  binary: /opt/basalt/engine/bin/basalt
+  source: /opt/basalt/engine
+  config: /app/basalt-container.json
+  port: 3998
+  # LAZY LOAD TRAP: the HTTP server answers BEFORE the ~131 GiB model loads;
+  # a cold load takes up to ~40 min on this rig (P1: LOAD_TIMEOUT=2400).
+  startup_timeout: 2400
+  # START CIRCUIT BREAKER: how many CONSECUTIVE failed start attempts from the
+  # request path are tolerated before the breaker opens and stops trying
+  # (requests for Basalt models then answer 503 "Basalt start circuit OPEN"
+  # with no spawn and no GPU handoff). This is the ceiling for the spawn-loop
+  # a retrying OWUI/Hermes drives when Basalt is down for a structural reason
+  # (stray wrapper on port 3998, GPU contention). Open the box: look at
+  # crash-quarantine/ and `pgrep -af basalt`, fix it, then
+  # POST /admin/basalt/reset (it only re-arms; it never starts Basalt). Any
+  # successful start closes it on its own. 0 = disabled (spawn forever).
+  max_consecutive_start_failures: 5
+  # Model names this backend serves (same label as Strata's — the `backend:`
+  # field on the model entry decides which one actually gets the traffic).
+  models:
+    - Qwen3.8-Flash-Next-Q4_K_XL-256k
+models:
+  # S1 dual-backend: routed to Strata (see `strata:` section above). No path/
+  # sha256 — Strata owns this model; the entry exists so resolve_model() and
+  # /v1/models know the name. tokenizer_encoding is the tiktoken fallback for
+  # cost counting only (Strata does its own tokenization).
+  Qwen3.8-Flash-Next-Q4_K_XL-256k:
+    backend: basalt
+    ctx_size: 262144
+    model_ctx_size: 262144
+    tokenizer_encoding: o200k_base
+  Qwen3.8-27B-Q4_1-kv_q4_0_q4_0-256k:
+    path: /models/main/Qwen3.8-27B-Q4_1.gguf
+    sha256: 3e020514545c310dfc511dc8d3ddc23482b645189cb9287816d84bed6eddd4ac
+    hf_repo: unsloth/Qwen3.8-27B-GGUF
+    gpu_layers: 99
+    ctx_size: 262144
+    model_ctx_size: 262144
+    threads: 20
+    keep_alive: 7200
+    priority: high
+    tokenizer_encoding: o200k_base
+    mmproj: /models/mmproj/Qwen3.8-27B-mmproj-BF16.gguf
+    mmproj_sha256: 83ee4f4f205fa514161778c41df1ea14144faa0f713510893b63c2395f5c2d53
+    mmproj_hf_repo: unsloth/Qwen3.8-27B-GGUF
+    cache:
+      type-k: q4_0
+      type-v: q4_0
+    speculative:
+      mtp_heads: true
+  Qwen3.8-27B-Q4_1-kv_q4_0_q4_0-256k-dflash2:
+    path: /models/main/Qwen3.8-27B-Q4_1.gguf
+    sha256: 3e020514545c310dfc511dc8d3ddc23482b645189cb9287816d84bed6eddd4ac
+    hf_repo: unsloth/Qwen3.8-27B-GGUF
+    gpu_layers: 99
+    ctx_size: 262144
+    model_ctx_size: 262144
+    threads: 20
+    keep_alive: 7200
+    priority: high
+    tokenizer_encoding: o200k_base
+    mmproj: /models/mmproj/Qwen3.8-27B-mmproj-BF16.gguf
+    mmproj_sha256: 83ee4f4f205fa514161778c41df1ea14144faa0f713510893b63c2395f5c2d53
+    mmproj_hf_repo: unsloth/Qwen3.8-27B-GGUF
+    cache:
+      type-k: q4_0
+      type-v: q4_0
+    speculative:
+      mtp_heads: false
+      dflash:
+        draft_model: /models/dflash/Qwen3.8-27B-DFlash2-Q5_K_M.gguf
+        draft_sha256: be29218c8ddf1684e2b4160c9afaf2602317897444164bb3a6413b03b96e3993
+        draft_hf_repo: z-lab/Qwen3.8-27B-DFlash2-GGUF
+  Qwen3.8-Flash-Next-UD-IQ4_XS-kv_q4_0_q4_0-256k-mtp:
+    path: /models/qwen38/UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf
+    sha256: 5ce89370720f8bf90890f439361282104c1aa1482d4013bb9a50923e758e71a4
+    hf_repo: unsloth/Qwen3.8-Flash-Next-GGUF
+    gpu_layers: 999
+    ctx_size: 262144
+    model_ctx_size: 262144
+    threads: 16
+    keep_alive: 7200
+    priority: high
+    tokenizer_encoding: o200k_base
+    mmproj: /models/mmproj/Qwen3.8-Flash-Next-mmproj-BF16.gguf
+    mmproj_sha256: 2e788f8c511d8093c7b43cb87b2fd7e14228340318057f8fb20c86df2efe2355
+    mmproj_hf_repo: unsloth/Qwen3.8-Flash-Next-GGUF
+    cache:
+      type-k: q4_0
+      type-v: q4_0
+    speculative:
+      mtp_heads: true
+      dflash:
+        draft_model: /models/qwen38/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf
+        draft_sha256: 5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6
+        draft_hf_repo: unsloth/Qwen3.8-Flash-Next-GGUF
+  Nex-N2-mini-UD-Q5_K_XL-kv_q8_0_q5_1-256k:
+    path: /models/main/Nex-N2-mini-UD-Q5_K_XL.gguf
+    sha256: 8543b2edc08a4a062882a7703fdb97f8da915dc5d09ba855adae52d483336919
+    hf_repo: sjakek/Nex-N2-mini-GGUF
+    gpu_layers: 99
+    ctx_size: 262144
+    model_ctx_size: 262144
+    threads: 20
+    keep_alive: 7200
+    priority: high
+    tokenizer_encoding: o200k_base
+    mmproj: /models/mmproj/Nex-N2-mini-mmproj-BF16.gguf
+    mmproj_sha256: dec669fa3d106affe37fda4a4771270a79c39ed5fda8985ee0d9865e7f46c181
+    mmproj_hf_repo: sjakek/Nex-N2-mini-GGUF
+    cache:
+      type-k: q8_0
+      type-v: q5_1
+    speculative:
+      mtp_heads: false
+  Nex-N2-mini-UD-Q5_K_XL-kv_q4_0_q4_0-256k:
+    path: /models/main/Nex-N2-mini-UD-Q5_K_XL.gguf
+    sha256: 8543b2edc08a4a062882a7703fdb97f8da915dc5d09ba855adae52d483336919
+    hf_repo: sjakek/Nex-N2-mini-GGUF
+    gpu_layers: 99
+    ctx_size: 262144
+    model_ctx_size: 262144
+    threads: 20
+    keep_alive: 7200
+    priority: normal
+    tokenizer_encoding: o200k_base
+    mmproj: /models/mmproj/Nex-N2-mini-mmproj-BF16.gguf
+    mmproj_sha256: dec669fa3d106affe37fda4a4771270a79c39ed5fda8985ee0d9865e7f46c181
+    mmproj_hf_repo: sjakek/Nex-N2-mini-GGUF
+    cache:
+      type-k: q4_0
+      type-v: q4_0
+    speculative:
+      mtp_heads: false
